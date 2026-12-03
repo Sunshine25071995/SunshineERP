@@ -1,8 +1,11 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import jsPDF from 'jspdf';
 import { JobCard, SlittingRoll } from '../types';
 import { useBackButton } from '../utils/useBackButton';
-import { X, Printer, FileDown, ChevronLeft, ChevronRight, Settings2, Tag, Check } from 'lucide-react';
+import {
+  X, Printer, FileDown, ChevronLeft, ChevronRight, Settings2, Tag, Check,
+  RefreshCw, CheckCircle2, AlertCircle
+} from 'lucide-react';
 
 interface LabelPrintModalProps {
   jobCard: JobCard;
@@ -27,6 +30,7 @@ export interface LabelData {
 const DEFAULT_WIDTH_MM = 100;
 const DEFAULT_HEIGHT_MM = 65;
 const STORAGE_KEY_SIZE = 'sunshine_label_dimensions_v2';
+const PRINT_AGENT_URL = 'http://127.0.0.1:9191';
 
 function formatDDMMYYYY(dateStr?: string): string {
   if (!dateStr) {
@@ -410,6 +414,45 @@ export const LabelPrintModal: React.FC<LabelPrintModalProps> = ({ jobCard, slitR
     } catch { /* ignore storage errors */ }
   }, [labelWidthMm, labelHeightMm]);
 
+  // Local Windows Print Agent status & batch printing
+  const [agentStatus, setAgentStatus] = useState<'checking' | 'connected' | 'offline'>('checking');
+  const [agentPrinters, setAgentPrinters] = useState<string[]>([]);
+  const [selectedPrinter, setSelectedPrinter] = useState<string>('');
+  const [isSendingToAgent, setIsSendingToAgent] = useState(false);
+  const [agentFeedback, setAgentFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [showAgentGuide, setShowAgentGuide] = useState(false);
+
+  const checkPrintAgent = useCallback(async () => {
+    setAgentStatus('checking');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1400);
+    try {
+      const res = await fetch(`${PRINT_AGENT_URL}/status`, {
+        method: 'GET',
+        credentials: 'omit',
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error('Agent error');
+      const data = await res.json();
+      if (data?.ok) {
+        const list: string[] = Array.isArray(data.printers) ? data.printers : [];
+        setAgentPrinters(list);
+        setSelectedPrinter((prev) => (prev && list.includes(prev) ? prev : (data.defaultPrinter || list[0] || '')));
+        setAgentStatus('connected');
+      } else {
+        setAgentStatus('offline');
+      }
+    } catch {
+      setAgentStatus('offline');
+    } finally {
+      clearTimeout(timer);
+    }
+  }, []);
+
+  useEffect(() => {
+    checkPrintAgent();
+  }, [checkPrintAgent]);
+
   // Helper to apply start-end range selection whenever range inputs or coil filter change
   const applyRange = (startStr: string, endStr: string, pool: SlittingRoll[]) => {
     const s = parseInt(startStr, 10);
@@ -508,8 +551,53 @@ export const LabelPrintModal: React.FC<LabelPrintModalProps> = ({ jobCard, slitR
   const safePreviewIdx = Math.min(previewIdx, Math.max(0, selectedLabels.length - 1));
   const activePreview = selectedLabels[safePreviewIdx] || null;
 
-  const handlePrint = (e?: React.FormEvent) => {
+  const handlePrint = async (e?: React.FormEvent) => {
     e?.preventDefault();
+    if (selectedLabels.length === 0) return;
+    if (agentStatus === 'connected') {
+      await handleAgentPrint();
+    } else {
+      printLabelsDirect(selectedLabels, jobCard.jobCode, labelWidthMm, labelHeightMm);
+    }
+  };
+
+  const handleAgentPrint = async () => {
+    if (selectedLabels.length === 0 || isSendingToAgent) return;
+    setIsSendingToAgent(true);
+    setAgentFeedback(null);
+    try {
+      const res = await fetch(`${PRINT_AGENT_URL}/print`, {
+        method: 'POST',
+        credentials: 'omit',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          printerName: selectedPrinter,
+          widthMm: labelWidthMm,
+          heightMm: labelHeightMm,
+          jobCode: jobCard.jobCode,
+          labels: selectedLabels,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.error || 'Print failed');
+      }
+      setAgentFeedback({
+        type: 'success',
+        text: `${data.printed || selectedLabels.length} label(s) printed cleanly on ${data.printer || selectedPrinter}!`,
+      });
+    } catch (err) {
+      setAgentFeedback({
+        type: 'error',
+        text: `Print error: ${err instanceof Error ? err.message : String(err)}`,
+      });
+      checkPrintAgent();
+    } finally {
+      setIsSendingToAgent(false);
+    }
+  };
+
+  const handleBrowserPrint = () => {
     if (selectedLabels.length === 0) return;
     printLabelsDirect(selectedLabels, jobCard.jobCode, labelWidthMm, labelHeightMm);
   };
@@ -573,6 +661,86 @@ export const LabelPrintModal: React.FC<LabelPrintModalProps> = ({ jobCard, slitR
             </div>
           ) : (
             <>
+              {/* Print Agent Status Banner */}
+              {agentStatus === 'connected' ? (
+                <div className="bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0 animate-pulse" />
+                    <span className="text-xs font-bold text-emerald-900 truncate">Print Agent Ready</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {agentPrinters.length > 0 && (
+                      <select
+                        value={selectedPrinter}
+                        onChange={(e) => setSelectedPrinter(e.target.value)}
+                        className="bg-white border border-emerald-300 rounded-lg px-2 py-1 text-[11px] font-bold text-emerald-950 max-w-[165px] focus:outline-none"
+                      >
+                        {agentPrinters.map((p) => (
+                          <option key={p} value={p}>{p}</option>
+                        ))}
+                      </select>
+                    )}
+                    <button
+                      type="button"
+                      onClick={checkPrintAgent}
+                      className="p-1.5 rounded-lg text-emerald-700 hover:bg-emerald-100"
+                      title="Refresh printer list"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="bg-amber-50/80 border border-amber-200 rounded-xl px-3 py-2 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className={`w-2 h-2 rounded-full shrink-0 ${agentStatus === 'checking' ? 'bg-amber-400 animate-ping' : 'bg-gray-400'}`} />
+                      <span className="text-[11px] font-bold text-amber-900">
+                        {agentStatus === 'checking' ? 'Connecting Print Agent…' : 'Print Agent Offline (Browser Fallback)'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setShowAgentGuide((v) => !v)}
+                        className="text-[11px] font-bold text-indigo-700 hover:underline"
+                      >
+                        {showAgentGuide ? 'Hide' : 'Start Kaise Karein?'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={checkPrintAgent}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-white border border-amber-300 text-[11px] font-bold text-amber-900 hover:bg-amber-100"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${agentStatus === 'checking' ? 'animate-spin' : ''}`} />
+                        <span>Retry</span>
+                      </button>
+                    </div>
+                  </div>
+                  {showAgentGuide && (
+                    <div className="text-[11px] text-amber-950 bg-white/80 rounded-lg p-2 border border-amber-200/70 space-y-1">
+                      <p>1. PC me <span className="font-mono font-bold">e:\Sunshine ERP\print-agent\Start-Print-Agent.bat</span> par double-click karein (ya ek baar <span className="font-mono font-bold">Install-AutoStart.bat</span> run karein).</p>
+                      <p>2. Chrome pehli baar "Allow local network" puche to <span className="font-bold">Allow</span> karein, phir <span className="font-bold">Retry</span> dabayein.</p>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {agentFeedback && (
+                <div className={`rounded-xl px-3 py-2 text-xs font-bold flex items-center gap-2 border ${
+                  agentFeedback.type === 'success'
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                    : 'bg-red-50 border-red-300 text-red-800'
+                }`}>
+                  {agentFeedback.type === 'success' ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                  )}
+                  <span>{agentFeedback.text}</span>
+                </div>
+              )}
+
               {/* Collapsible Sticker Dimension / Override Bar */}
               {showSizeSettings && (
                 <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2.5 animate-fade-in">
@@ -808,15 +976,17 @@ export const LabelPrintModal: React.FC<LabelPrintModalProps> = ({ jobCard, slitR
                 )}
               </div>
 
-              <div className="bg-amber-50/70 border border-amber-200 rounded-xl px-3 py-2 text-[11px] text-amber-900 leading-snug">
-                <span className="font-bold">TSC Printer Setup:</span> Print popup me Printer <span className="font-semibold">TSC</span> select karein · Paper <span className="font-mono font-bold">{labelWidthMm}×{labelHeightMm}mm</span> · Margins <span className="font-bold">None</span> · Scale <span className="font-bold">100%</span>.
-              </div>
+              {agentStatus !== 'connected' && (
+                <div className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-[11px] text-slate-600 leading-snug">
+                  <span className="font-bold">Tip:</span> Print Agent off hai isliye Browser Print khulega. Permanent 1-click direct print (bina Portrait popup) ke liye <span className="font-mono font-bold">print-agent\Start-Print-Agent.bat</span> run karein.
+                </div>
+              )}
             </>
           )}
         </div>
 
         {/* Footer Action Buttons */}
-        <div className="px-5 py-4 border-t border-gray-100 flex gap-2.5 shrink-0">
+        <div className="px-5 py-4 border-t border-gray-100 flex gap-2 shrink-0">
           <button
             type="button"
             onClick={handleDownloadPdf}
@@ -826,14 +996,35 @@ export const LabelPrintModal: React.FC<LabelPrintModalProps> = ({ jobCard, slitR
             <FileDown className="w-4 h-4" />
             <span>Label PDF</span>
           </button>
+          {agentStatus === 'connected' && (
+            <button
+              type="button"
+              onClick={handleBrowserPrint}
+              disabled={selectedLabels.length === 0}
+              title="Browser Print Dialog (Fallback)"
+              className="px-3 flex items-center justify-center bg-white hover:bg-gray-50 disabled:opacity-40 text-gray-600 font-bold py-3 rounded-xl text-xs btn-press transition-colors border border-gray-200"
+            >
+              <Printer className="w-4 h-4" />
+            </button>
+          )}
           <button
             type="button"
             onClick={() => handlePrint()}
-            disabled={selectedLabels.length === 0}
-            className="flex-[1.5] flex items-center justify-center gap-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white font-bold py-3 rounded-xl text-sm btn-press shadow-sm transition-colors"
+            disabled={selectedLabels.length === 0 || isSendingToAgent}
+            className={`flex-[1.6] flex items-center justify-center gap-2 disabled:opacity-40 text-white font-bold py-3 rounded-xl text-sm btn-press shadow-sm transition-colors ${
+              agentStatus === 'connected'
+                ? 'bg-emerald-600 hover:bg-emerald-700'
+                : 'bg-indigo-600 hover:bg-indigo-700'
+            }`}
           >
             <Printer className="w-4 h-4" />
-            <span>Print Labels ({selectedLabels.length})</span>
+            <span>
+              {isSendingToAgent
+                ? 'Printing…'
+                : agentStatus === 'connected'
+                  ? `Direct Print (${selectedLabels.length})`
+                  : `Print Labels (${selectedLabels.length})`}
+            </span>
           </button>
         </div>
       </div>
